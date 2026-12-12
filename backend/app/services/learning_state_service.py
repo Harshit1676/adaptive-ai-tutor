@@ -60,12 +60,12 @@ class LearningStateService:
         logger.info(f"LearningState: {user_id} on {topic} -> confidence {state.confidence_score:.2f}")
         return state.confidence_score
 
-    def get_suggested_mode(self, db: Session, user_id: str, topic: str, same_question_count: int = 0) -> str:
+    def get_suggested_mode(self, db: Session, user_id: str, topic: str, same_question_count: int = 0) -> str | None:
         """
         Calculates if the system should trigger an adaptive mode switch.
         """
         if not user_id or topic == "general":
-            return "PRACTICE"
+            return None
 
         state = db.query(LearningState).filter(
             LearningState.user_id == user_id,
@@ -73,14 +73,14 @@ class LearningStateService:
         ).first()
 
         if not state:
-            return "PRACTICE"
+            return None
 
         if state.confidence_score < 0.4:
             return "REVISION"
         elif state.confidence_score > 0.7:
             return "EXAM"
         else:
-            return "PRACTICE"
+            return None
 
     def get_weak_topics(self, db: Session, user_id: str, limit: int = 3) -> list[str]:
         """

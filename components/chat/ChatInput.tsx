@@ -1,7 +1,7 @@
 "use client";
 
 import { Send, Paperclip, Sparkles } from "lucide-react";
-import { useState, useRef } from "react";
+import { useEffect, useState, useRef } from "react";
 import { useRouter } from "next/navigation";
 
 interface ChatInputProps {
@@ -15,9 +15,12 @@ export default function ChatInput({ onSendMessage, onUploadComplete, disabled, m
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [input, setInput] = useState("");
   const [isUploading, setIsUploading] = useState(false);
+  const [status, setStatus] = useState("");
+  const upload = useRef<AbortController | null>(null);
+  useEffect(() => () => upload.current?.abort(), []);
 
   const handleSubmit = () => {
-    if (!input.trim() || disabled) return;
+    if (!input.trim() || disabled || isUploading) return;
     onSendMessage(input);
     setInput("");
   };
@@ -31,15 +34,29 @@ export default function ChatInput({ onSendMessage, onUploadComplete, disabled, m
     if (!file) return;
 
     setIsUploading(true);
+    const controller = new AbortController();
+    upload.current = controller;
+    setStatus("Uploading " + file.name + "…");
     try {
-      const { uploadDocument } = await import("@/lib/api");
+      const { uploadDocument, getDocuments } = await import("@/lib/api");
       const res = await uploadDocument(file);
-      if (onUploadComplete && res.docId) {
-        onUploadComplete(res.docId, file.name);
+      if (controller.signal.aborted) return;
+      setStatus("Indexing " + file.name + " for chat…");
+      for (let attempt = 0; attempt < 90; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        if (controller.signal.aborted) return;
+        const doc = (await getDocuments()).find(item => item.id === res.docId);
+        if (controller.signal.aborted) return;
+        if (!doc || doc.status === "failed") throw new Error("Could not index this file. Check Documents for details.");
+        if (doc.status === "ready") {
+          onUploadComplete?.(doc.id, doc.name);
+          setStatus("");
+          return;
+        }
       }
+      setStatus("Still processing. Open Documents and choose Chat with file when ready.");
     } catch (error) {
-      console.error("Upload failed", error);
-      alert("Failed to upload document");
+      setStatus(error instanceof Error ? error.message : "Failed to upload document");
     } finally {
       setIsUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
@@ -77,7 +94,7 @@ export default function ChatInput({ onSendMessage, onUploadComplete, disabled, m
 
   return (
     <div className="relative w-full max-w-4xl mx-auto px-4 md:px-6 pb-6 pt-2">
-      {/* Hidden file input */}
+      {status && <p role="status" className="mb-2 text-sm">{status}</p>}
       <input
         ref={fileInputRef}
         type="file"
@@ -104,7 +121,7 @@ export default function ChatInput({ onSendMessage, onUploadComplete, disabled, m
         {/* Attachment Button */}
         <button
           onClick={handleAttachmentClick}
-          disabled={isUploading}
+          disabled={isUploading || disabled}
           className="p-3 text-[var(--color-muted-foreground)] hover:text-[var(--color-foreground)] transition-colors rounded-l-2xl disabled:opacity-50 cursor-pointer"
           aria-label="Attach Document"
           title="Upload a document"

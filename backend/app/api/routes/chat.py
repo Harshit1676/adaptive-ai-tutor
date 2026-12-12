@@ -5,13 +5,14 @@ Supports both JSON response and SSE streaming
 import uuid
 import json
 import logging
+from dataclasses import dataclass
 from typing import List, Optional, AsyncGenerator, Dict, Any
 from fastapi import APIRouter, HTTPException, Depends, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 
-from app.core.database import get_db
+from app.core.database import SessionLocal, get_db
 from app.core.auth import get_current_user
 from app.models.user import User
 from app.models.chat import ChatSession, ChatMessage
@@ -44,8 +45,15 @@ class ChatResponse(BaseModel):
     confidence_score: Optional[float] = None
 
 
-async def sse_generator(rag_service: RAGService, query: str, documents: List,
-                        conversation_history: List[Dict], session_id: str, db: Session, user_id: str, mode: str) -> AsyncGenerator[str, None]:
+@dataclass(frozen=True)
+class ChatDocument:
+    id: str
+    name: str
+    embedding_provider: str
+
+
+async def sse_generator(rag_service: RAGService, query: str, documents: List[ChatDocument],
+                        conversation_history: List[Dict], session_id: str, user_id: str, mode: str) -> AsyncGenerator[str, None]:
     """
     SSE generator that streams RAG response tokens to the client.
     Also saves the complete message to the database after streaming completes.
@@ -56,6 +64,7 @@ async def sse_generator(rag_service: RAGService, query: str, documents: List,
     # Emit session ID first so frontend can sync URL immediately
     yield f"data: {json.dumps({'type': 'session', 'sessionId': session_id})}\n\n"
 
+    db = SessionLocal()
     try:
         async for event in rag_service.generate_response_stream(
             query=query,
@@ -113,6 +122,8 @@ async def sse_generator(rag_service: RAGService, query: str, documents: List,
             "content": "The tutor could not finish this reply. Try sending the question again.",
         }
         yield f"data: {json.dumps(notice)}\n\n"
+    finally:
+        db.close()
 
     # End of SSE stream
     yield "data: [DONE]\n\n"
@@ -133,6 +144,24 @@ async def chat(
     - text/event-stream: Stream tokens via SSE
     - application/json: Return complete response (fallback)
     """
+    selected_ids = set(request.documentIds or [])
+    documents = []
+    if selected_ids:
+        documents = db.query(Document).filter(
+            Document.id.in_(selected_ids), Document.user_id == current_user.id
+        ).all()
+        if len(documents) != len(selected_ids):
+            raise HTTPException(status_code=404, detail="A selected document is unavailable. Remove it and try again.")
+        if any(doc.status == DocumentStatus.FAILED for doc in documents):
+            raise HTTPException(status_code=422, detail="A selected document failed to index. Remove it or upload it again.")
+        if any(doc.status != DocumentStatus.READY for doc in documents):
+            raise HTTPException(status_code=409, detail="A selected document is still indexing. Wait until it is Ready in Documents, then try again.")
+    elif request.mode.upper() != "NORMAL":
+        documents = db.query(Document).filter(
+            Document.user_id == current_user.id, Document.status == DocumentStatus.READY
+        ).all()
+    chat_documents = [ChatDocument(doc.id, doc.name, doc.embedding_provider) for doc in documents]
+
     # Get or create chat session
     session_id = request.sessionId
     if not session_id:
@@ -156,20 +185,6 @@ async def chat(
             session.mode = request.mode
             db.commit()
 
-    # Get documents to search
-    if request.documentIds:
-        documents = db.query(Document).filter(
-            Document.id.in_(request.documentIds),
-            Document.user_id == current_user.id,
-            Document.status == DocumentStatus.READY
-        ).all()
-    else:
-        # Get all ready documents for user
-        documents = db.query(Document).filter(
-            Document.user_id == current_user.id,
-            Document.status == DocumentStatus.READY
-        ).all()
-
     # Get conversation history for query rewriting
     recent_messages = db.query(ChatMessage).filter(
         ChatMessage.session_id == session_id
@@ -188,7 +203,7 @@ async def chat(
         # SSE streaming response
         rag_service = RAGService()
         return StreamingResponse(
-            sse_generator(rag_service, request.query, documents, conversation_history, session_id, db, current_user.id, request.mode),
+            sse_generator(rag_service, request.query, chat_documents, conversation_history, session_id, current_user.id, request.mode),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -200,17 +215,9 @@ async def chat(
         # Fallback to JSON response for backward compatibility
         rag_service = RAGService()
 
-        if not documents:
-            response_text = await rag_service.generate_without_context(request.query)
-            return {
-                "message": response_text,
-                "sources": [],
-                "sessionId": session_id
-            }
-
         result = await rag_service.generate_response(
             query=request.query,
-            documents=documents,
+            documents=chat_documents,
             conversation_history=conversation_history,
             mode=request.mode,
             user_id=current_user.id,

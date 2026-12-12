@@ -18,7 +18,7 @@ If you already have `backend/.env`, keep it and add any missing settings from th
 
 Run `start.bat` and open [localhost:3000](http://localhost:3000). The backend health check is at [localhost:8000/api/health](http://localhost:8000/api/health). The first document may take longer while the embedding model downloads and loads.
 
-In Chat, use **Revision** to ask a question about an indexed document and see its citation. **Normal** is the general chat mode. The backend uses vector search by default. If you have cached the cross encoder and want to compare ranking quality, set `ENABLE_RERANKING=true`. Set `ENABLE_QUERY_REWRITE=true` to use an additional model request for follow-up retrieval queries.
+In Chat, select an indexed document to ask a question about it and see its citation, including in **Normal** mode. Normal mode without a selected document is for general chat. Use **Revision** for concise study notes. The backend uses vector search by default. If you have cached the cross encoder and want to compare ranking quality, set `ENABLE_RERANKING=true`. Set `ENABLE_QUERY_REWRITE=true` to use an additional model request for follow-up retrieval queries.
 
 ## Learn the embedding flow
 

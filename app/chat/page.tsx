@@ -3,7 +3,7 @@
 import ChatMessage from "@/components/chat/ChatMessage";
 import ChatInput from "@/components/chat/ChatInput";
 import { useEffect, useRef, useState, Suspense } from "react";
-import { API_BASE, ChatMessage as MessageType, Source } from "@/lib/api";
+import { getDocuments, getChatMessages, API_BASE, ChatMessage as MessageType, Source } from "@/lib/api";
 import { useSearchParams, useRouter } from "next/navigation";
 import { BrainCircuit, GraduationCap, Repeat, Target, ChevronDown } from "lucide-react";
 
@@ -14,8 +14,11 @@ function ChatContent() {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [messages, setMessages] = useState<MessageType[]>([]);
   const [isGenerating, setIsGenerating] = useState(false);
-  const [sessionId, setSessionId] = useState<string | undefined>(undefined);
-  const [hasInitialized, setHasInitialized] = useState(false);
+  const sessionId = searchParams.get("sessionId") || searchParams.get("id") || undefined;
+  const documentId = searchParams.get("documentId");
+  const createdSession = useRef<string | undefined>(undefined);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
   const [selectedDocs, setSelectedDocs] = useState<{id: string, name: string}[]>([]);
   
   // Adaptive Tutor State
@@ -24,47 +27,34 @@ function ChatContent() {
   const [suggestMode, setSuggestMode] = useState<string | null>(null);
   const [confidenceScore, setConfidenceScore] = useState<number | null>(null);
 
-  // Sync URL params with state on mount and url changes
   useEffect(() => {
-    const urlSessionId = searchParams.get("sessionId") || searchParams.get("id");
-    
-    if (urlSessionId && urlSessionId !== sessionId) {
-      setSessionId(urlSessionId);
-      
-      const fetchMessages = async () => {
-        try {
-          const { getChatMessages } = await import("@/lib/api");
-          const msgs = await getChatMessages(urlSessionId);
-          if (msgs && msgs.length > 0) {
-            setMessages(msgs);
-          } else {
-            setMessages([]);
-          }
-        } catch (e) {
-          console.error("Failed to load chat history:", e);
-        }
-      };
-      fetchMessages();
-    } else if (!urlSessionId && sessionId) {
-      // "New Chat" clicked
-      setSessionId(undefined);
-      setMessages([]);
+    if (sessionId && createdSession.current === sessionId) {
+      createdSession.current = undefined;
+      return;
     }
-    
-    const urlDocId = searchParams.get("documentId");
-    if (urlDocId && !hasInitialized) {
-      const fetchDocs = async () => {
-         const { getDocuments } = await import("@/lib/api");
-         const docs = await getDocuments();
-         const target = docs.find(d => d.id === urlDocId);
-         if (target) {
-            setSelectedDocs([{ id: target.id, name: target.name }]);
-         }
-      };
-      fetchDocs();
-      setHasInitialized(true);
+    let active = true;
+    setLoading(true);
+    setLoadError("");
+    setMessages([]);
+    setSelectedDocs([]);
+    async function load() {
+      const ids: string[] = documentId ? [documentId] : sessionId
+        ? JSON.parse(sessionStorage.getItem("chat-files:" + sessionId) || "[]") : [];
+      const [history, docs] = await Promise.all([
+        sessionId ? getChatMessages(sessionId) : [],
+        ids.length ? getDocuments() : [],
+      ]);
+      if (!active) return;
+      setMessages(history);
+      const ready = docs.filter(doc => ids.includes(doc.id) && doc.status === "ready");
+      setSelectedDocs(ready.map(({ id, name }) => ({ id, name })));
+      if (ready.length !== ids.length) setLoadError("A selected file is unavailable. Check Documents before asking about it.");
     }
-  }, [searchParams, sessionId, hasInitialized]);
+    load().catch(() => {
+      if (active) setLoadError("Could not restore the chat or files. Refresh to try again.");
+    }).finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [sessionId, documentId]);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -106,7 +96,12 @@ function ChatContent() {
         body: JSON.stringify(payload)
       });
 
-      if (!response.ok || !response.body) throw new Error(`Chat request failed (${response.status})`);
+      if (!response.ok) {
+        const error = await response.json().catch(() => null);
+        showNotice(typeof error?.detail === "string" ? error.detail : "The tutor could not start this reply. Please try again.");
+        return;
+      }
+      if (!response.body) throw new Error("The tutor returned an empty response");
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -173,7 +168,8 @@ function ChatContent() {
       showNotice("The reply was interrupted. Try sending the question again.");
     } finally {
       if (returnedSessionId && !sessionId) {
-        setSessionId(returnedSessionId);
+        createdSession.current = returnedSessionId;
+        sessionStorage.setItem("chat-files:" + returnedSessionId, JSON.stringify(selectedDocs.map(d => d.id)));
         router.replace(`?sessionId=${returnedSessionId}`, { scroll: false });
       }
       setIsGenerating(false);
@@ -282,6 +278,7 @@ function ChatContent() {
       </div>
 
       <div className="pt-2 bg-gradient-to-t from-[var(--color-background)] via-[var(--color-background)] to-transparent shrink-0">
+        {loadError && <p role="alert" className="text-center text-sm">{loadError}</p>}
         {selectedDocs.length > 0 && (
           <div className="flex flex-wrap gap-2 px-6 pb-2 max-w-4xl mx-auto">
             <span className="text-xs text-[var(--color-muted-foreground)] font-medium flex items-center mr-1">Context:</span>
@@ -289,7 +286,12 @@ function ChatContent() {
               <div key={doc.id} className="flex items-center gap-1.5 px-3 py-1 bg-[var(--color-primary)]/10 text-[var(--color-primary)] rounded-full text-xs font-semibold">
                  <span>{doc.name}</span>
                  <button 
-                  onClick={() => setSelectedDocs(prev => prev.filter(d => d.id !== doc.id))} 
+                  disabled={isGenerating}
+                  onClick={() => {
+                    const remaining = selectedDocs.filter(d => d.id !== doc.id);
+                    setSelectedDocs(remaining);
+                    if (sessionId) sessionStorage.setItem("chat-files:" + sessionId, JSON.stringify(remaining.map(d => d.id)));
+                  }}
                   className="hover:text-red-500 rounded-full w-4 h-4 flex items-center justify-center transition-colors"
                   aria-label="Remove context"
                  >
@@ -301,8 +303,13 @@ function ChatContent() {
         )}
         <ChatInput 
           onSendMessage={handleSendMessage} 
-          disabled={isGenerating} 
-          onUploadComplete={(docId, fileName) => setSelectedDocs(prev => [...prev, { id: docId, name: fileName }])}
+          key={sessionId || documentId || "new"}
+          disabled={isGenerating || loading}
+          onUploadComplete={(id, name) => {
+            const next = [...selectedDocs, { id, name }];
+            setSelectedDocs(next);
+            if (sessionId) sessionStorage.setItem("chat-files:" + sessionId, JSON.stringify(next.map(d => d.id)));
+          }}
           mode={mode}
         />
       </div>

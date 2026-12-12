@@ -4,6 +4,10 @@ Handles query rewriting, vector search, reranking, and response generation
 """
 import asyncio
 import logging
+import re
+from sqlalchemy import or_
+from app.core.database import SessionLocal
+from app.models.document import DocumentChunk
 from itertools import zip_longest
 from starlette.concurrency import run_in_threadpool
 from qdrant_client.models import Filter, FieldCondition, MatchAny, Range
@@ -12,12 +16,13 @@ from app.core.config import settings
 from app.services.llm_client import create_llm_client
 from app.services.vector_store import collection_for_provider, vector_store
 from app.services.embedding_service import get_embedding_service
-from app.core.prompts import get_prompt_for_mode
+from app.core.prompts import NORMAL_DOCUMENT_PROMPT, get_prompt_for_mode
 from app.services.topic_service import get_topic_service
 from app.services.learning_state_service import get_learning_state_service
 from app.services.evaluation_service import get_evaluation_service
 
 logger = logging.getLogger(__name__)
+NO_SEARCHABLE_EXCERPTS = "The document is selected, but I could not retrieve any indexed excerpts. Try uploading it again from Documents."
 
 # Global session tracking
 _user_sessions = {}
@@ -87,9 +92,43 @@ Standalone question:"""
 
         return response.choices[0].message.content.strip()
 
+    @staticmethod
+    def _lookup_courses(query, document):
+        """Keep exact identifiers and the rows following a term heading together."""
+        codes = set(re.findall(r"\b[A-Z]{2,8}\d{3,5}\b", query.upper()))
+        terms = re.findall(r"\b(?:sem(?:ester)?|term)\s*[-:]?\s*(\d{1,2})\b", query, re.I)
+        if not (codes or terms) or len(codes) + len(terms) > 10:
+            return []
+        keys = sorted(codes) + [f"{label} {n}" for n in terms for label in ("Term", "Semester", "Sem")]
+        pattern = re.compile(r"\b(?:" + "|".join(map(re.escape, keys)) + r")\b", re.I)
+        with SessionLocal() as db:
+            scoped = db.query(DocumentChunk).filter(DocumentChunk.document_id == document.id)
+            matches = scoped.filter(or_(*(DocumentChunk.content.ilike(f"%{key}%") for key in keys))).order_by(
+                DocumentChunk.chunk_index
+            ).limit(100).all()
+            hits = [row for row in matches if pattern.search(row.content)]
+            if not hits or not codes.issubset({m.upper() for row in hits for m in pattern.findall(row.content)}):
+                return []
+            indices = {row.chunk_index + offset for row in hits[:10] for offset in (0, 1)}
+            rows = scoped.filter(DocumentChunk.chunk_index.in_(indices)).order_by(DocumentChunk.chunk_index).all()
+            pages = {}
+            for row in rows:
+                key = row.page_number
+                if key not in pages and row not in hits:
+                    continue
+                if key not in pages:
+                    pages[key] = dict(id=row.id, doc_id=document.id, doc_name=document.name,
+                                      page=key, score=1.0, content="", exact=True)
+                pages[key]["content"] += row.content + "\n"
+            return list(pages.values())[:5]
+
     async def _retrieve(
         self, query: str, documents: List[Any], sequential: bool
     ) -> List[Dict[str, Any]]:
+        if not sequential and len(documents) == 1:
+            exact = await run_in_threadpool(self._lookup_courses, query, documents[0])
+            if exact:
+                return exact
         groups: dict[str, list[str]] = {}
         for document in documents:
             groups.setdefault(document.embedding_provider, []).append(document.id)
@@ -164,6 +203,8 @@ Standalone question:"""
         Rerank results using cross-encoder for better relevance.
         Uses sentence-transformers for semantic reranking.
         """
+        if results and results[0].get("exact"):
+            return results
         if not settings.ENABLE_RERANKING or len(results) < 2:
             return results[:top_k]
 
@@ -206,13 +247,13 @@ Standalone question:"""
     ) -> Dict[str, Any]:
         """
         Main RAG pipeline: rewrite query, retrieve context, rerank, and generate response.
-        If mode is NORMAL, bypasses RAG and acts as a standard conversational agent.
+        When no documents are supplied, respond without retrieval.
         """
 
 
-        # Step 0: NORMAL Mode directly bypasses RAG
-        if mode.upper() == "NORMAL":
-            return await self.generate_without_context(query, mode=mode, conversation_history=conversation_history)
+        if not documents:
+            text = await self.generate_without_context(query, mode=mode, conversation_history=conversation_history)
+            return {"text": text, "sources": []}
 
         # Step 1: Rewrite query using conversation context
         rewritten_query = await self._rewrite_query(query, conversation_history or [])
@@ -220,11 +261,7 @@ Standalone question:"""
         # Step 2: Generate embedding for query
 
         # Step 3: Search vector database
-        document_ids = [doc.id for doc in documents]
         document_map = {doc.id: doc for doc in documents}
-
-        if not document_ids:
-            return await self.generate_without_context(query, mode=mode, conversation_history=conversation_history)
 
         SEQUENTIAL_KEYWORDS = [
             "page by page",
@@ -238,8 +275,7 @@ Standalone question:"""
         reranked_results = search_results
 
         if not search_results:
-            # No results from vector search, respond without context
-            return await self.generate_without_context(query, mode=mode, conversation_history=conversation_history)
+            return {"text": NO_SEARCHABLE_EXCERPTS, "sources": []}
 
         # Step 4: Rerank results
         if not use_sequential:
@@ -258,7 +294,7 @@ Standalone question:"""
         sources = []
 
         for result in reranked_results:
-            context_chunks.append(f"[Page {result['page']}] {result['content']}")
+            context_chunks.append(f"[{result['doc_name']}, Page {result['page']}] {result['content']}")
             doc_obj = document_map.get(result["doc_id"])
             sources.append({
                 "page": result["page"],
@@ -320,7 +356,7 @@ Standalone question:"""
         logger.info(f"[RAG] Mode: {mode} | Retrieval: {'Sequential' if use_sequential else 'Vector'} | Pages: {len(sources)} | Topic: {detected_topic} | Conf: {new_conf} | Diff: {exam_state_prompt.strip()} | Suggest: {suggested_mode}")
 
         # Step 7: Generate response with LLM
-        system_prompt = get_prompt_for_mode(mode)
+        system_prompt = NORMAL_DOCUMENT_PROMPT if mode.upper() == "NORMAL" else get_prompt_for_mode(mode)
         if use_sequential:
             system_prompt += "\nStay within the scope of the document. You may simplify or rephrase, but do not introduce unrelated concepts."
         if exam_state_prompt:
@@ -393,12 +429,11 @@ Answer:"""
         Main RAG pipeline with streaming response.
         Yields SSE events for tokens as they are generated.
         Integrates learning state tracking and evaluation.
-        If mode is NORMAL, bypasses RAG and streams as a standard conversational agent.
+        When no documents are supplied, stream a reply without retrieval.
         """
 
 
-        # Step 0: NORMAL Mode directly bypasses RAG
-        if mode.upper() == "NORMAL":
+        if not documents:
             async for chunk in self.generate_without_context_stream(query, mode=mode, conversation_history=conversation_history):
                 yield chunk
             return
@@ -409,13 +444,7 @@ Answer:"""
         # Step 2: Generate embedding for query
 
         # Step 3: Search vector database
-        document_ids = [doc.id for doc in documents]
         document_map = {doc.id: doc for doc in documents}
-
-        if not document_ids:
-            async for chunk in self.generate_without_context_stream(query, mode=mode, conversation_history=conversation_history):
-                yield chunk
-            return
 
         SEQUENTIAL_KEYWORDS = [
             "page by page",
@@ -429,9 +458,8 @@ Answer:"""
         reranked_results = search_results
 
         if not search_results:
-            # No results from vector search, stream response without context
-            async for chunk in self.generate_without_context_stream(query, mode=mode, conversation_history=conversation_history):
-                yield chunk
+            yield {"type": "text", "content": NO_SEARCHABLE_EXCERPTS}
+            yield {"type": "done"}
             return
 
         # Step 4: Rerank results
@@ -451,7 +479,7 @@ Answer:"""
         sources = []
 
         for result in reranked_results:
-            context_chunks.append(f"[Page {result['page']}] {result['content']}")
+            context_chunks.append(f"[{result['doc_name']}, Page {result['page']}] {result['content']}")
             doc_obj = document_map.get(result["doc_id"])
             sources.append({
                 "page": result["page"],
@@ -522,7 +550,7 @@ Answer:"""
         }
 
         # Step 7: Generate response with LLM streaming
-        system_prompt = get_prompt_for_mode(mode)
+        system_prompt = NORMAL_DOCUMENT_PROMPT if mode.upper() == "NORMAL" else get_prompt_for_mode(mode)
         if use_sequential:
             system_prompt += "\nStay within the scope of the document. You may simplify or rephrase, but do not introduce unrelated concepts."
         if exam_state_prompt:

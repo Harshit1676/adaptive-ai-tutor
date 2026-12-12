@@ -3,6 +3,7 @@
 import { FileText, UploadCloud, File, Trash2, CheckCircle2, Clock, CircleAlert } from "lucide-react";
 import { useCallback, useEffect, useState, useRef, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
+import Link from "next/link";
 import { getDocuments, uploadDocument, deleteDocument, Document } from "@/lib/api";
 
 function DocumentsContent() {
@@ -150,7 +151,13 @@ function DocumentsContent() {
                   </div>
                 </div>
 
-                <div className="flex items-center gap-6">
+                <div className="flex flex-wrap items-center justify-end gap-3">
+                  {doc.status === "ready" && (
+                    <Link href={{ pathname: "/chat", query: { documentId: doc.id } }}
+                      className="text-sm font-medium text-[var(--color-primary)] hover:underline">
+                      Chat with file
+                    </Link>
+                  )}
                   <div className="flex items-center gap-1.5">
                     {doc.status === 'ready' ? (
                       <>
